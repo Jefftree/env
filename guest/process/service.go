@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
@@ -117,6 +118,10 @@ func (s *Service) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputRequ
 	}
 }
 
+// streamChunkSize caps each ProcessOutput payload so large bursts stay below
+// gRPC's 4 MiB default message limit and avoid multi-megabyte allocations.
+const streamChunkSize = 64 * 1024
+
 // outputCursor tracks read offsets into a process's spool files and sends deltas.
 type outputCursor struct {
 	state  *ProcessState
@@ -126,27 +131,54 @@ type outputCursor struct {
 }
 
 func (c *outputCursor) flush() error {
-	data, next, err := ReadSpool(c.state.StdoutPath, c.stdout)
-	if err != nil {
-		return status.Errorf(codes.Internal, "reading stdout: %v", err)
+	if err := c.flushFile("stdout", c.state.StdoutPath, &c.stdout, func(b []byte) *ateenvv1alpha.ProcessOutput {
+		return &ateenvv1alpha.ProcessOutput{Output: &ateenvv1alpha.ProcessOutput_Stdout{Stdout: b}}
+	}); err != nil {
+		return err
 	}
-	if len(data) > 0 {
-		if err := c.stream.Send(&ateenvv1alpha.ProcessOutput{Output: &ateenvv1alpha.ProcessOutput_Stdout{Stdout: data}}); err != nil {
-			return err
-		}
-	}
-	c.stdout = next
+	return c.flushFile("stderr", c.state.StderrPath, &c.stderr, func(b []byte) *ateenvv1alpha.ProcessOutput {
+		return &ateenvv1alpha.ProcessOutput{Output: &ateenvv1alpha.ProcessOutput_Stderr{Stderr: b}}
+	})
+}
 
-	data, next, err = ReadSpool(c.state.StderrPath, c.stderr)
+func (c *outputCursor) flushFile(name, path string, offset *int64, wrap func([]byte) *ateenvv1alpha.ProcessOutput) error {
+	f, err := os.Open(path)
 	if err != nil {
-		return status.Errorf(codes.Internal, "reading stderr: %v", err)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return status.Errorf(codes.Internal, "reading %s: %v", name, err)
 	}
-	if len(data) > 0 {
-		if err := c.stream.Send(&ateenvv1alpha.ProcessOutput{Output: &ateenvv1alpha.ProcessOutput_Stderr{Stderr: data}}); err != nil {
-			return err
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return status.Errorf(codes.Internal, "reading %s: %v", name, err)
+	}
+	size := info.Size()
+	if *offset >= size {
+		// Never move the cursor backwards: an offset past the end means
+		// "skip everything written so far".
+		return nil
+	}
+
+	buf := make([]byte, min(size-*offset, streamChunkSize))
+	for *offset < size {
+		toRead := int(min(size-*offset, int64(len(buf))))
+		n, readErr := f.ReadAt(buf[:toRead], *offset)
+		if n > 0 {
+			if err := c.stream.Send(wrap(buf[:n])); err != nil {
+				return err
+			}
+			*offset += int64(n)
+		}
+		if errors.Is(readErr, io.EOF) || (readErr == nil && n == 0) {
+			break
+		}
+		if readErr != nil {
+			return status.Errorf(codes.Internal, "reading %s: %v", name, readErr)
 		}
 	}
-	c.stderr = next
 	return nil
 }
 

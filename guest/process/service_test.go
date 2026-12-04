@@ -15,12 +15,14 @@
 package process
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"math"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -233,6 +235,83 @@ func TestStreamOutputOffsets(t *testing.T) {
 	}
 	if exit == nil {
 		t.Fatalf("snapshot of an exited process should end with exit")
+	}
+}
+
+func TestStreamOutputChunksLargePayload(t *testing.T) {
+	client := setupTestServer(t)
+
+	// Exceed gRPC-Go's 4 MiB default client receive limit on both streams while
+	// staying within DefaultMaxLogBytes (10 MiB).
+	const payloadSize = 5 * 1024 * 1024
+	stdoutWant := bytes.Repeat([]byte("a"), payloadSize)
+	stderrWant := bytes.Repeat([]byte("b"), payloadSize)
+	dir := t.TempDir()
+	stdoutPath := filepath.Join(dir, "stdout")
+	stderrPath := filepath.Join(dir, "stderr")
+	if err := os.WriteFile(stdoutPath, stdoutWant, 0o600); err != nil {
+		t.Fatalf("writing stdout payload: %v", err)
+	}
+	if err := os.WriteFile(stderrPath, stderrWant, 0o600); err != nil {
+		t.Fatalf("writing stderr payload: %v", err)
+	}
+
+	started := start(t, client, &ateenvv1alpha.StartProcessRequest{
+		Command: []string{"sh", "-c", `cat "$1"; cat "$2" >&2`, "_", stdoutPath, stderrPath},
+	})
+	// Wait until both spools are fully on disk before attaching so flush must
+	// chunk the complete 5 MiB spools rather than relying on live pipe reads.
+	wait(t, client, started.GetProcessId())
+
+	stream, err := client.StreamProcessOutput(context.Background(), &ateenvv1alpha.StreamProcessOutputRequest{
+		ProcessId: started.GetProcessId(),
+	})
+	if err != nil {
+		t.Fatalf("StreamProcessOutput failed: %v", err)
+	}
+
+	var gotOut, gotErr bytes.Buffer
+	var outChunks, errChunks int
+	var exit *ateenvv1alpha.Process
+	for {
+		msg, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("stream recv: %v", err)
+		}
+		switch out := msg.GetOutput().(type) {
+		case *ateenvv1alpha.ProcessOutput_Stdout:
+			if len(out.Stdout) > streamChunkSize {
+				t.Fatalf("stdout chunk size = %d, want <= %d", len(out.Stdout), streamChunkSize)
+			}
+			outChunks++
+			gotOut.Write(out.Stdout)
+		case *ateenvv1alpha.ProcessOutput_Stderr:
+			if len(out.Stderr) > streamChunkSize {
+				t.Fatalf("stderr chunk size = %d, want <= %d", len(out.Stderr), streamChunkSize)
+			}
+			errChunks++
+			gotErr.Write(out.Stderr)
+		case *ateenvv1alpha.ProcessOutput_Exit:
+			exit = out.Exit
+		default:
+			t.Fatalf("unexpected output %T", out)
+		}
+	}
+
+	if exit == nil || exit.GetExitCode() != 0 {
+		t.Fatalf("expected exit code 0, got %v", exit)
+	}
+	if outChunks < 2 || errChunks < 2 {
+		t.Fatalf("expected chunked delivery, got %d stdout chunks and %d stderr chunks", outChunks, errChunks)
+	}
+	if !bytes.Equal(gotOut.Bytes(), stdoutWant) {
+		t.Errorf("stdout length = %d, want %d", gotOut.Len(), len(stdoutWant))
+	}
+	if !bytes.Equal(gotErr.Bytes(), stderrWant) {
+		t.Errorf("stderr length = %d, want %d", gotErr.Len(), len(stderrWant))
 	}
 }
 
